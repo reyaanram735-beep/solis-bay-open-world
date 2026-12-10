@@ -18,6 +18,15 @@ jobs:
           PF=$(find extracted -name project.godot | head -n 1)
           echo "PROJECT_DIR=$(dirname "$PF")" >> $GITHUB_ENV
 
+      - name: Patch for mobile compatibility
+        run: |
+          sed -i 's/^renderer\/rendering_method="mobile"/renderer\/rendering_method="gl_compatibility"/' "$PROJECT_DIR/project.godot"
+          sed -i 's/^renderer\/rendering_method.mobile="mobile"/renderer\/rendering_method.mobile="gl_compatibility"/' "$PROJECT_DIR/project.godot"
+          sed -i 's/PackedStringArray("4.2", "Mobile")/PackedStringArray("4.3", "GL Compatibility")/' "$PROJECT_DIR/project.godot"
+          sed -i 's/^glow_enabled = true/glow_enabled = false/' "$PROJECT_DIR/resources/world_environment.tres"
+          sed -i 's/glow_enabled = true/glow_enabled = false/g' "$PROJECT_DIR/scripts/core/game_settings.gd"
+          grep -n "rendering_method\|features" "$PROJECT_DIR/project.godot"
+
       - name: Find Java and Android SDK
         run: |
           JAVAC=$(readlink -f "$(which javac)")
@@ -30,9 +39,6 @@ jobs:
           echo "ANDROID_SDK_FOUND=$SDK" >> $GITHUB_ENV
           echo "Java: $JAVA_HOME_FOUND"
           echo "SDK: $SDK"
-          ls "$SDK" || true
-          ls "$SDK/build-tools" || true
-          ls "$SDK/platforms" || true
 
       - name: Setup templates and Android settings
         run: |
