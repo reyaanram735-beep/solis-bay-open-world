@@ -13,16 +13,16 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
 
     container:
       image: barichello/godot-ci:4.3
 
     steps:
-      - name: Checkout repository
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Find and extract Godot project
+      - name: Find and extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
@@ -33,8 +33,8 @@ jobs:
             solis_bay_human_fix_01.zip \
             solis_bay_visual_upgrade_02.zip \
             solis_bay_visual_upgrade_01.zip \
-            godot_project.zip; do
-
+            godot_project.zip
+          do
             if [ -f "$candidate" ]; then
               ZIP_FILE="$candidate"
               break
@@ -50,15 +50,14 @@ jobs:
           echo "Selected ZIP: $ZIP_FILE"
 
           unzip -t "$ZIP_FILE"
-
           mkdir -p extracted
-
           unzip -q "$ZIP_FILE" -d extracted
 
-          PROJECT_FILE="$(find "$GITHUB_WORKSPACE/extracted" -type f -name project.godot -print -quit)"
+          PROJECT_FILE="$(find "$GITHUB_WORKSPACE/extracted" \
+            -type f -name project.godot -print -quit)"
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: project.godot missing!"
+            echo "ERROR: project.godot not found!"
             exit 1
           fi
 
@@ -72,66 +71,7 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           echo "Project found: $PROJECT_DIR"
-
-      - name: Configure Android renderer
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - "$PROJECT_DIR/project.godot" <<'PY'
-          import pathlib
-          import sys
-
-          path = pathlib.Path(sys.argv[1])
-          lines = path.read_text(encoding="utf-8").splitlines()
-
-          output = []
-          in_rendering = False
-          seen_method = False
-          seen_mobile = False
-
-          for line in lines:
-              stripped = line.strip()
-
-              if stripped.startswith("[") and stripped.endswith("]"):
-                  if in_rendering:
-                      if not seen_method:
-                          output.append('renderer/rendering_method="gl_compatibility"')
-                      if not seen_mobile:
-                          output.append('renderer/rendering_method.mobile="gl_compatibility"')
-
-                  in_rendering = stripped == "[rendering]"
-
-              if in_rendering and stripped.startswith("renderer/rendering_method="):
-                  output.append('renderer/rendering_method="gl_compatibility"')
-                  seen_method = True
-
-              elif in_rendering and stripped.startswith("renderer/rendering_method.mobile="):
-                  output.append('renderer/rendering_method.mobile="gl_compatibility"')
-                  seen_mobile = True
-
-              else:
-                  output.append(line)
-
-          if in_rendering:
-              if not seen_method:
-                  output.append('renderer/rendering_method="gl_compatibility"')
-              if not seen_mobile:
-                  output.append('renderer/rendering_method.mobile="gl_compatibility"')
-
-          if not any(line.strip() == "[rendering]" for line in output):
-              output.extend([
-                  "",
-                  "[rendering]",
-                  'renderer/rendering_method="gl_compatibility"',
-                  'renderer/rendering_method.mobile="gl_compatibility"'
-              ])
-
-          path.write_text("\n".join(output) + "\n", encoding="utf-8")
-          print("Android renderer configured.")
-          PY
-
-          grep -n 'renderer/rendering_method' "$PROJECT_DIR/project.godot"
+          ls -la "$PROJECT_DIR"
 
       - name: Check build environment
         shell: bash
@@ -153,8 +93,8 @@ jobs:
             /opt/android-sdk \
             /root/android-sdk \
             /usr/lib/android-sdk \
-            /usr/local/lib/android/sdk; do
-
+            /usr/local/lib/android/sdk
+          do
             if [ -n "$candidate" ] &&
                [ -d "$candidate/platforms" ] &&
                [ -d "$candidate/build-tools" ]; then
@@ -181,21 +121,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          GODOT_CONFIG_DIR="$HOME/.config/godot"
-          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates"
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.3.stable"
 
-          mkdir -p "$GODOT_CONFIG_DIR"
-          mkdir -p "$TEMPLATE_DIR"
-
-          if [ -d /root/.local/share/godot/export_templates/4.3.stable ]; then
-            mkdir -p "$TEMPLATE_DIR/4.3.stable"
-            cp -a /root/.local/share/godot/export_templates/4.3.stable/. "$TEMPLATE_DIR/4.3.stable/"
-          fi
-
-          if [ ! -d "$TEMPLATE_DIR/4.3.stable" ]; then
-            echo "ERROR: Godot export templates missing!"
+          if [ ! -d "$TEMPLATE_DIR" ]; then
+            echo "ERROR: Godot 4.3 export templates missing!"
+            ls -la "$HOME/.local/share/godot/export_templates" || true
             exit 1
           fi
+
+          mkdir -p "$HOME/.config/godot"
+          mkdir -p "$GITHUB_WORKSPACE/build"
 
           keytool -genkeypair -noprompt \
             -keyalg RSA \
@@ -207,7 +142,7 @@ jobs:
             -keypass android \
             -dname "CN=Android Debug,O=Android,C=US"
 
-          cat > "$GODOT_CONFIG_DIR/editor_settings-4.tres" <<EOF
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
@@ -218,55 +153,58 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
 
-      - name: Validate Godot project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p build
-
-          godot --headless \
-            --editor \
-            --path "$PROJECT_DIR" \
-            --import \
-            --quit 2>&1 | tee build/import.log
-
       - name: Validate Android preset
         shell: bash
         run: |
           set -euo pipefail
 
-          if ! grep -q '^name="Android"$' "$PROJECT_DIR/export_presets.cfg"; then
+          PRESET="$PROJECT_DIR/export_presets.cfg"
+
+          if ! grep -Eq '^[[:space:]]*name="Android"[[:space:]]*$' "$PRESET"; then
             echo "ERROR: Android export preset not found!"
-            cat "$PROJECT_DIR/export_presets.cfg"
+            cat "$PRESET"
             exit 1
           fi
 
-          if ! grep -q '^architectures/arm64-v8a=true$' "$PROJECT_DIR/export_presets.cfg"; then
+          if ! grep -Eq '^[[:space:]]*architectures/arm64-v8a=true[[:space:]]*$' "$PRESET"; then
             echo "ERROR: ARM64 architecture is not enabled!"
             exit 1
           fi
 
-      - name: Export Android APK
+          echo "Android ARM64 preset verified."
+
+      - name: Import Godot project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          godot --headless \
+            --editor \
+            --path "$PROJECT_DIR" \
+            --import \
+            --quit 2>&1 | tee "$GITHUB_WORKSPACE/build/import.log"
+
+      - name: Build Android APK
         shell: bash
         run: |
           set -euo pipefail
 
           godot --headless \
             --path "$PROJECT_DIR" \
-            --export-debug "Android" \
+            --export-debug \
+            "Android" \
             "$GITHUB_WORKSPACE/build/solis-bay-android.apk" \
-            2>&1 | tee build/export.log
+            2>&1 | tee "$GITHUB_WORKSPACE/build/export.log"
 
-          if [ ! -s build/solis-bay-android.apk ]; then
-            echo "ERROR: APK export failed!"
+          if [ ! -s "$GITHUB_WORKSPACE/build/solis-bay-android.apk" ]; then
+            echo "ERROR: APK was not generated!"
             exit 1
           fi
 
-          echo "APK successfully created!"
-          ls -lh build/solis-bay-android.apk
+          echo "APK generated successfully!"
+          ls -lh "$GITHUB_WORKSPACE/build/solis-bay-android.apk"
 
-      - name: Upload APK and diagnostic logs
+      - name: Upload APK and build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -276,5 +214,5 @@ jobs:
             build/import.log
             build/export.log
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
           
