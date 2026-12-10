@@ -7,192 +7,274 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  build-android:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
 
     container:
       image: barichello/godot-ci:4.3
 
     steps:
-      - name: Checkout project
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract latest project ZIP
+      - name: Find and extract Godot project
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          if [ -f solis_bay_visual_upgrade_02.zip ]; then
-            ZIP_FILE="solis_bay_visual_upgrade_02.zip"
-          elif [ -f solis_bay_visual_upgrade_01.zip ]; then
-            ZIP_FILE="solis_bay_visual_upgrade_01.zip"
-          elif [ -f godot_project.zip ]; then
-            ZIP_FILE="godot_project.zip"
-          else
-            echo "ERROR: No Solis Bay project ZIP found!"
+          ZIP_FILE=""
+
+          for candidate in \
+            solis_bay_human_fix_01.zip \
+            solis_bay_visual_upgrade_02.zip \
+            solis_bay_visual_upgrade_01.zip \
+            godot_project.zip; do
+
+            if [ -f "$candidate" ]; then
+              ZIP_FILE="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: Project ZIP not found!"
+            ls -la
             exit 1
           fi
 
           echo "Selected ZIP: $ZIP_FILE"
 
+          unzip -t "$ZIP_FILE"
+
           mkdir -p extracted
+
           unzip -q "$ZIP_FILE" -d extracted
 
-          PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
+          PROJECT_FILE="$(find "$GITHUB_WORKSPACE/extracted" -type f -name project.godot -print -quit)"
 
           if [ -z "$PROJECT_FILE" ]; then
             echo "ERROR: project.godot missing!"
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+          PROJECT_DIR="$(dirname "$PROJECT_FILE")"
 
           if [ ! -f "$PROJECT_DIR/export_presets.cfg" ]; then
-            echo "ERROR: Android export preset missing!"
+            echo "ERROR: export_presets.cfg missing!"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           echo "Project found: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
 
-      - name: Check Java and Android SDK
+      - name: Configure Android renderer
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          JAVAC=$(readlink -f "$(which javac)")
-          JAVA_HOME_FOUND=$(dirname "$(dirname "$JAVAC")")
+          python3 - "$PROJECT_DIR/project.godot" <<'PY'
+          import pathlib
+          import sys
 
-          echo "JAVA_HOME_FOUND=$JAVA_HOME_FOUND" >> "$GITHUB_ENV"
+          path = pathlib.Path(sys.argv[1])
+          lines = path.read_text(encoding="utf-8").splitlines()
 
-          SDK=""
+          output = []
+          in_rendering = False
+          seen_method = False
+          seen_mobile = False
 
-          for d in \
-            "$ANDROID_HOME" \
-            "$ANDROID_SDK_ROOT" \
-            /usr/lib/android-sdk \
+          for line in lines:
+              stripped = line.strip()
+
+              if stripped.startswith("[") and stripped.endswith("]"):
+                  if in_rendering:
+                      if not seen_method:
+                          output.append('renderer/rendering_method="gl_compatibility"')
+                      if not seen_mobile:
+                          output.append('renderer/rendering_method.mobile="gl_compatibility"')
+
+                  in_rendering = stripped == "[rendering]"
+
+              if in_rendering and stripped.startswith("renderer/rendering_method="):
+                  output.append('renderer/rendering_method="gl_compatibility"')
+                  seen_method = True
+
+              elif in_rendering and stripped.startswith("renderer/rendering_method.mobile="):
+                  output.append('renderer/rendering_method.mobile="gl_compatibility"')
+                  seen_mobile = True
+
+              else:
+                  output.append(line)
+
+          if in_rendering:
+              if not seen_method:
+                  output.append('renderer/rendering_method="gl_compatibility"')
+              if not seen_mobile:
+                  output.append('renderer/rendering_method.mobile="gl_compatibility"')
+
+          if not any(line.strip() == "[rendering]" for line in output):
+              output.extend([
+                  "",
+                  "[rendering]",
+                  'renderer/rendering_method="gl_compatibility"',
+                  'renderer/rendering_method.mobile="gl_compatibility"'
+              ])
+
+          path.write_text("\n".join(output) + "\n", encoding="utf-8")
+          print("Android renderer configured.")
+          PY
+
+          grep -n 'renderer/rendering_method' "$PROJECT_DIR/project.godot"
+
+      - name: Check build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          godot --version
+          javac -version
+          keytool -help >/dev/null
+
+          JAVAC_PATH="$(readlink -f "$(command -v javac)")"
+          JAVA_HOME_FOUND="$(dirname "$(dirname "$JAVAC_PATH")")"
+
+          SDK_FOUND=""
+
+          for candidate in \
+            "${ANDROID_HOME:-}" \
+            "${ANDROID_SDK_ROOT:-}" \
             /opt/android-sdk \
             /root/android-sdk \
-            /usr/local/lib/android/sdk
-          do
-            if [ -n "$d" ] && [ -d "$d/platform-tools" ]; then
-              SDK="$d"
+            /usr/lib/android-sdk \
+            /usr/local/lib/android/sdk; do
+
+            if [ -n "$candidate" ] &&
+               [ -d "$candidate/platforms" ] &&
+               [ -d "$candidate/build-tools" ]; then
+              SDK_FOUND="$candidate"
               break
             fi
           done
 
-          if [ -z "$SDK" ]; then
+          if [ -z "$SDK_FOUND" ]; then
             echo "ERROR: Android SDK not found!"
+            echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+            echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
             exit 1
           fi
 
-          echo "ANDROID_SDK_FOUND=$SDK" >> "$GITHUB_ENV"
+          echo "JAVA_HOME_FOUND=$JAVA_HOME_FOUND" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_FOUND=$SDK_FOUND" >> "$GITHUB_ENV"
 
           echo "Java: $JAVA_HOME_FOUND"
-          echo "Android SDK: $SDK"
+          echo "Android SDK: $SDK_FOUND"
 
-      - name: Configure Android export
+      - name: Prepare Android export
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          mkdir -p ~/.local/share/godot/export_templates
+          GODOT_CONFIG_DIR="$HOME/.config/godot"
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates"
 
-          TEMPLATE_DIR="/root/.local/share/godot/export_templates/4.3.stable"
+          mkdir -p "$GODOT_CONFIG_DIR"
+          mkdir -p "$TEMPLATE_DIR"
 
-          if [ -d "$TEMPLATE_DIR" ]; then
-            cp -r "$TEMPLATE_DIR" \
-              ~/.local/share/godot/export_templates/
+          if [ -d /root/.local/share/godot/export_templates/4.3.stable ]; then
+            mkdir -p "$TEMPLATE_DIR/4.3.stable"
+            cp -a /root/.local/share/godot/export_templates/4.3.stable/. "$TEMPLATE_DIR/4.3.stable/"
           fi
 
-          if [ ! -d "$HOME/.local/share/godot/export_templates/4.3.stable" ]; then
-            echo "ERROR: Godot 4.3 export templates missing!"
+          if [ ! -d "$TEMPLATE_DIR/4.3.stable" ]; then
+            echo "ERROR: Godot export templates missing!"
             exit 1
           fi
 
-          keytool -keyalg RSA \
-            -genkeypair \
-            -alias androiddebugkey \
-            -keypass android \
-            -keystore debug.keystore \
-            -storepass android \
-            -dname "CN=Android Debug,O=Android,C=US" \
+          keytool -genkeypair -noprompt \
+            -keyalg RSA \
+            -keysize 2048 \
             -validity 9999 \
-            -deststoretype pkcs12
+            -alias androiddebugkey \
+            -keystore "$GITHUB_WORKSPACE/debug.keystore" \
+            -storepass android \
+            -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US"
 
-          mkdir -p ~/.config/godot
-
-          for f in editor_settings-4.tres editor_settings-4.3.tres
-          do
-            cat > ~/.config/godot/$f <<EOF
+          cat > "$GODOT_CONFIG_DIR/editor_settings-4.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
           export/android/java_sdk_path = "$JAVA_HOME_FOUND"
           export/android/android_sdk_path = "$ANDROID_SDK_FOUND"
-          export/android/debug_keystore = "$(pwd)/debug.keystore"
+          export/android/debug_keystore = "$GITHUB_WORKSPACE/debug.keystore"
           export/android/debug_keystore_user = "androiddebugkey"
           export/android/debug_keystore_pass = "android"
           EOF
-          done
 
-      - name: Import Godot project
+      - name: Validate Godot project
         shell: bash
         run: |
-          set -e
-
-          godot --headless \
-            --path "$PROJECT_DIR" \
-            --import
-
-      - name: Validate Android preset
-        shell: bash
-        run: |
-          set -e
-
-          if ! grep -q 'name="Android"' \
-            "$PROJECT_DIR/export_presets.cfg"; then
-            echo "ERROR: Android preset not found!"
-            exit 1
-          fi
-
-          if ! grep -q 'architectures/arm64-v8a=true' \
-            "$PROJECT_DIR/export_presets.cfg"; then
-            echo "ERROR: ARM64 architecture is not enabled!"
-            exit 1
-          fi
-
-          echo "Android ARM64 preset verified."
-
-      - name: Build Android APK
-        shell: bash
-        run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p build
 
           godot --headless \
+            --editor \
             --path "$PROJECT_DIR" \
-            --export-debug \
-            "Android" \
-            "$(pwd)/build/solis-bay.apk"
+            --import \
+            --quit 2>&1 | tee build/import.log
 
-          if [ ! -s build/solis-bay.apk ]; then
-            echo "ERROR: APK was not generated!"
+      - name: Validate Android preset
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! grep -q '^name="Android"$' "$PROJECT_DIR/export_presets.cfg"; then
+            echo "ERROR: Android export preset not found!"
+            cat "$PROJECT_DIR/export_presets.cfg"
             exit 1
           fi
 
-          echo "APK generated successfully:"
-          ls -lh build/solis-bay.apk
+          if ! grep -q '^architectures/arm64-v8a=true$' "$PROJECT_DIR/export_presets.cfg"; then
+            echo "ERROR: ARM64 architecture is not enabled!"
+            exit 1
+          fi
 
-      - name: Upload APK
+      - name: Export Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          godot --headless \
+            --path "$PROJECT_DIR" \
+            --export-debug "Android" \
+            "$GITHUB_WORKSPACE/build/solis-bay-android.apk" \
+            2>&1 | tee build/export.log
+
+          if [ ! -s build/solis-bay-android.apk ]; then
+            echo "ERROR: APK export failed!"
+            exit 1
+          fi
+
+          echo "APK successfully created!"
+          ls -lh build/solis-bay-android.apk
+
+      - name: Upload APK and diagnostic logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: solis-bay-visual-upgrade-02
-          path: build/solis-bay.apk
-          if-no-files-found: error
-          retention-days: 14
+          name: solis-bay-android-build
+          path: |
+            build/solis-bay-android.apk
+            build/import.log
+            build/export.log
+          if-no-files-found: warn
+          retention-days: 7
           
