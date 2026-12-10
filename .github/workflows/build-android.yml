@@ -1,0 +1,49 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract project
+        run: |
+          mkdir -p extracted
+          unzip -q godot_project.zip -d extracted
+          PF=$(find extracted -name project.godot | head -n 1)
+          echo "PROJECT_DIR=$(dirname "$PF")" >> $GITHUB_ENV
+
+      - name: Setup templates and Android settings
+        run: |
+          mkdir -p ~/.local/share/godot/export_templates
+          cp -r /root/.local/share/godot/export_templates/4.3.stable ~/.local/share/godot/export_templates/
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android -keystore debug.keystore -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          mkdir -p ~/.config/godot
+          for f in editor_settings-4.tres editor_settings-4.3.tres; do
+          cat > ~/.config/godot/$f <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "/usr/lib/android-sdk"
+          export/android/debug_keystore = "$(pwd)/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+
+      - name: Export APK
+        run: |
+          PRESET=$(grep -m1 '^name=' "$PROJECT_DIR/export_presets.cfg" | cut -d'"' -f2)
+          echo "Preset: $PRESET"
+          mkdir -p build
+          godot --headless --path "$PROJECT_DIR" --import || true
+          godot --headless --path "$PROJECT_DIR" --export-debug "$PRESET" "$(pwd)/build/solis-bay.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: solis-bay-apk
+          path: build/
