@@ -13,7 +13,7 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     container:
       image: barichello/godot-ci:4.3
@@ -21,6 +21,25 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
+
+      - name: Check required tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          command -v godot
+          command -v javac
+          command -v keytool
+          command -v unzip
+
+          if ! command -v curl >/dev/null 2>&1 && \
+             ! command -v wget >/dev/null 2>&1; then
+            echo "ERROR: curl or wget is required!"
+            exit 1
+          fi
+
+          godot --version
+          javac -version
 
       - name: Find and extract project ZIP
         shell: bash
@@ -42,14 +61,15 @@ jobs:
           done
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: Project ZIP not found!"
+            echo "ERROR: Solis Bay project ZIP not found!"
             ls -la
             exit 1
           fi
 
-          echo "Selected ZIP: $ZIP_FILE"
+          echo "Selected project: $ZIP_FILE"
 
           unzip -t "$ZIP_FILE"
+
           mkdir -p extracted
           unzip -q "$ZIP_FILE" -d extracted
 
@@ -70,17 +90,12 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Project found: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
 
-      - name: Check build environment
+      - name: Check Java and Android SDK
         shell: bash
         run: |
           set -euo pipefail
-
-          godot --version
-          javac -version
-          keytool -help >/dev/null
 
           JAVAC_PATH="$(readlink -f "$(command -v javac)")"
           JAVA_HOME_FOUND="$(dirname "$(dirname "$JAVAC_PATH")")"
@@ -95,8 +110,8 @@ jobs:
             /usr/lib/android-sdk \
             /usr/local/lib/android/sdk
           do
-            if [ -n "$candidate" ] &&
-               [ -d "$candidate/platforms" ] &&
+            if [ -n "$candidate" ] && \
+               [ -d "$candidate/platforms" ] && \
                [ -d "$candidate/build-tools" ]; then
               SDK_FOUND="$candidate"
               break
@@ -116,23 +131,81 @@ jobs:
           echo "Java: $JAVA_HOME_FOUND"
           echo "Android SDK: $SDK_FOUND"
 
-      - name: Prepare Android export
+      - name: Download and install Godot 4.3 export templates
         shell: bash
         run: |
           set -euo pipefail
 
+          TEMPLATE_URL="https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz"
+
+          TEMP_DIR="$GITHUB_WORKSPACE/godot-template-download"
+          ARCHIVE="$TEMP_DIR/export_templates.tpz"
           TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.3.stable"
 
-          if [ ! -d "$TEMPLATE_DIR" ]; then
-            echo "ERROR: Godot 4.3 export templates missing!"
-            ls -la "$HOME/.local/share/godot/export_templates" || true
+          mkdir -p "$TEMP_DIR"
+          mkdir -p "$(dirname "$TEMPLATE_DIR")"
+
+          if command -v curl >/dev/null 2>&1; then
+            curl -fL --retry 3 --retry-delay 2 \
+              "$TEMPLATE_URL" -o "$ARCHIVE"
+          elif command -v wget >/dev/null 2>&1; then
+            wget -O "$ARCHIVE" "$TEMPLATE_URL"
+          else
+            echo "ERROR: No download tool available!"
             exit 1
           fi
+
+          if [ ! -s "$ARCHIVE" ]; then
+            echo "ERROR: Template download is empty!"
+            exit 1
+          fi
+
+          unzip -t "$ARCHIVE"
+          mkdir -p "$TEMP_DIR/unpacked"
+          unzip -q "$ARCHIVE" -d "$TEMP_DIR/unpacked"
+
+          TEMPLATE_SOURCE="$TEMP_DIR/unpacked/templates"
+
+          if [ ! -d "$TEMPLATE_SOURCE" ]; then
+            TEMPLATE_SOURCE="$(find "$TEMP_DIR/unpacked" \
+              -type f -name android_debug.apk \
+              -printf '%h\n' -quit)"
+          fi
+
+          if [ -z "$TEMPLATE_SOURCE" ] || \
+             [ ! -d "$TEMPLATE_SOURCE" ]; then
+            echo "ERROR: Android export templates not found in archive!"
+            find "$TEMP_DIR/unpacked" -maxdepth 3 -type f
+            exit 1
+          fi
+
+          mkdir -p "$TEMPLATE_DIR"
+          cp -a "$TEMPLATE_SOURCE/." "$TEMPLATE_DIR/"
+
+          if [ ! -s "$TEMPLATE_DIR/android_debug.apk" ]; then
+            echo "ERROR: android_debug.apk template missing!"
+            exit 1
+          fi
+
+          if [ ! -s "$TEMPLATE_DIR/android_release.apk" ]; then
+            echo "ERROR: android_release.apk template missing!"
+            exit 1
+          fi
+
+          echo "Godot 4.3 Android templates installed successfully."
+          ls -lh "$TEMPLATE_DIR/android_debug.apk"
+          ls -lh "$TEMPLATE_DIR/android_release.apk"
+
+      - name: Prepare Android signing
+        shell: bash
+        run: |
+          set -euo pipefail
 
           mkdir -p "$HOME/.config/godot"
           mkdir -p "$GITHUB_WORKSPACE/build"
 
           keytool -genkeypair -noprompt \
+            -storetype JKS \
             -keyalg RSA \
             -keysize 2048 \
             -validity 9999 \
@@ -153,7 +226,7 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
 
-      - name: Validate Android preset
+      - name: Validate Android export preset
         shell: bash
         run: |
           set -euo pipefail
@@ -161,7 +234,7 @@ jobs:
           PRESET="$PROJECT_DIR/export_presets.cfg"
 
           if ! grep -Eq '^[[:space:]]*name="Android"[[:space:]]*$' "$PRESET"; then
-            echo "ERROR: Android export preset not found!"
+            echo "ERROR: Android preset not found!"
             cat "$PRESET"
             exit 1
           fi
@@ -178,11 +251,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          mkdir -p "$GITHUB_WORKSPACE/build"
+
           godot --headless \
             --editor \
             --path "$PROJECT_DIR" \
             --import \
-            --quit 2>&1 | tee "$GITHUB_WORKSPACE/build/import.log"
+            --quit \
+            2>&1 | tee "$GITHUB_WORKSPACE/build/import.log"
 
       - name: Build Android APK
         shell: bash
@@ -196,15 +272,17 @@ jobs:
             "$GITHUB_WORKSPACE/build/solis-bay-android.apk" \
             2>&1 | tee "$GITHUB_WORKSPACE/build/export.log"
 
-          if [ ! -s "$GITHUB_WORKSPACE/build/solis-bay-android.apk" ]; then
+          APK="$GITHUB_WORKSPACE/build/solis-bay-android.apk"
+
+          if [ ! -s "$APK" ]; then
             echo "ERROR: APK was not generated!"
             exit 1
           fi
 
           echo "APK generated successfully!"
-          ls -lh "$GITHUB_WORKSPACE/build/solis-bay-android.apk"
+          ls -lh "$APK"
 
-      - name: Upload APK and build logs
+      - name: Upload APK and diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
