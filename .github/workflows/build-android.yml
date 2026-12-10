@@ -15,20 +15,26 @@ jobs:
       image: barichello/godot-ci:4.3
 
     steps:
-      - name: Checkout repository
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Extract updated Godot project
+      - name: Find and extract latest project ZIP
         shell: bash
         run: |
           set -e
 
-          ZIP_FILE="solis_bay_visual_upgrade_01.zip"
-
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: Updated project ZIP not found!"
+          if [ -f solis_bay_visual_upgrade_02.zip ]; then
+            ZIP_FILE="solis_bay_visual_upgrade_02.zip"
+          elif [ -f solis_bay_visual_upgrade_01.zip ]; then
+            ZIP_FILE="solis_bay_visual_upgrade_01.zip"
+          elif [ -f godot_project.zip ]; then
+            ZIP_FILE="godot_project.zip"
+          else
+            echo "ERROR: No Solis Bay project ZIP found!"
             exit 1
           fi
+
+          echo "Selected ZIP: $ZIP_FILE"
 
           mkdir -p extracted
           unzip -q "$ZIP_FILE" -d extracted
@@ -36,7 +42,7 @@ jobs:
           PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: project.godot not found!"
+            echo "ERROR: project.godot missing!"
             exit 1
           fi
 
@@ -49,32 +55,10 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Godot project found:"
-          echo "$PROJECT_DIR"
+          echo "Project found: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
 
-      - name: Configure mobile renderer
-        shell: bash
-        run: |
-          set -e
-
-          PROJECT_FILE="$PROJECT_DIR/project.godot"
-
-          sed -i \
-            's#^renderer/rendering_method="mobile"#renderer/rendering_method="gl_compatibility"#' \
-            "$PROJECT_FILE"
-
-          sed -i \
-            's#^renderer/rendering_method.mobile="mobile"#renderer/rendering_method.mobile="gl_compatibility"#' \
-            "$PROJECT_FILE"
-
-          sed -i \
-            's/^_environment_ref\.glow_enabled = true/_environment_ref.glow_enabled = false/' \
-            "$PROJECT_DIR/scripts/core/game_settings.gd"
-
-          echo "Renderer configuration:"
-          grep -E '^renderer/rendering_method' "$PROJECT_FILE"
-
-      - name: Find Java and Android SDK
+      - name: Check Java and Android SDK
         shell: bash
         run: |
           set -e
@@ -110,21 +94,24 @@ jobs:
           echo "Java: $JAVA_HOME_FOUND"
           echo "Android SDK: $SDK"
 
-      - name: Configure Android export templates
+      - name: Configure Android export
         shell: bash
         run: |
           set -e
 
-          TEMPLATE_DIR="/root/.local/share/godot/export_templates/4.3.stable"
-
           mkdir -p ~/.local/share/godot/export_templates
+
+          TEMPLATE_DIR="/root/.local/share/godot/export_templates/4.3.stable"
 
           if [ -d "$TEMPLATE_DIR" ]; then
             cp -r "$TEMPLATE_DIR" \
               ~/.local/share/godot/export_templates/
           fi
 
-          mkdir -p ~/.config/godot
+          if [ ! -d "$HOME/.local/share/godot/export_templates/4.3.stable" ]; then
+            echo "ERROR: Godot 4.3 export templates missing!"
+            exit 1
+          fi
 
           keytool -keyalg RSA \
             -genkeypair \
@@ -135,6 +122,8 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US" \
             -validity 9999 \
             -deststoretype pkcs12
+
+          mkdir -p ~/.config/godot
 
           for f in editor_settings-4.tres editor_settings-4.3.tres
           do
@@ -150,7 +139,7 @@ jobs:
           EOF
           done
 
-      - name: Import and validate Godot project
+      - name: Import Godot project
         shell: bash
         run: |
           set -e
@@ -159,42 +148,50 @@ jobs:
             --path "$PROJECT_DIR" \
             --import
 
-      - name: Export Android ARM64 APK
+      - name: Validate Android preset
         shell: bash
         run: |
           set -e
 
-          PRESET=$(grep -m1 '^name=' \
-            "$PROJECT_DIR/export_presets.cfg" \
-            | cut -d'"' -f2)
-
-          if [ -z "$PRESET" ]; then
-            echo "ERROR: Android export preset not found!"
+          if ! grep -q 'name="Android"' \
+            "$PROJECT_DIR/export_presets.cfg"; then
+            echo "ERROR: Android preset not found!"
             exit 1
           fi
 
-          echo "Using preset: $PRESET"
+          if ! grep -q 'architectures/arm64-v8a=true' \
+            "$PROJECT_DIR/export_presets.cfg"; then
+            echo "ERROR: ARM64 architecture is not enabled!"
+            exit 1
+          fi
+
+          echo "Android ARM64 preset verified."
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -e
 
           mkdir -p build
 
           godot --headless \
             --path "$PROJECT_DIR" \
             --export-debug \
-            "$PRESET" \
+            "Android" \
             "$(pwd)/build/solis-bay.apk"
 
           if [ ! -s build/solis-bay.apk ]; then
-            echo "ERROR: APK export failed!"
+            echo "ERROR: APK was not generated!"
             exit 1
           fi
 
-          echo "APK successfully generated."
+          echo "APK generated successfully:"
           ls -lh build/solis-bay.apk
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: solis-bay-visual-upgrade-01
+          name: solis-bay-visual-upgrade-02
           path: build/solis-bay.apk
           if-no-files-found: error
           retention-days: 14
